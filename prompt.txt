@@ -1,0 +1,1104 @@
+ubuntu@ip-172-31-90-86:~$ cd /etc/nginx/sites-enabled/
+ubuntu@ip-172-31-90-86:/etc/nginx/sites-enabled$ ls
+default  default.backup  frontend
+ubuntu@ip-172-31-90-86:/etc/nginx/sites-enabled$ cat frontend 
+# HTTPS Server Block
+server {
+    listen 443 ssl; # managed by Certbot
+    server_name soundofmeme.com www.soundofmeme.com;
+    root /var/www/soundofmeme.com;
+    index index.html index.htm;
+
+    ssl_certificate /etc/letsencrypt/live/soundofmeme.com/fullchain.pem; # managed by Certbot
+    ssl_certificate_key /etc/letsencrypt/live/soundofmeme.com/privkey.pem; # managed by Certbot
+    include /etc/letsencrypt/options-ssl-nginx.conf; # managed by Certbot
+    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem; # managed by Certbot
+
+    # Bot-specific /song/ route
+    location ~ ^/song/(.*) {
+        if ($http_user_agent ~* "(WhatsApp|Telegram|Twitterbot|LinkedInBot|facebookexternalhit|Googlebot|bingbot|pintrest|Slackbot-LinkExpending|Discordbot)") {
+            rewrite ^/song/(.*)$ /songdata/$1 break;
+            proxy_pass https://testapi.soundofmeme.com;
+        }
+
+        proxy_set_header Host               $host;
+        proxy_set_header X-Real-IP          $remote_addr;
+        proxy_set_header X-Forwarded-For    $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto  $scheme;
+
+        try_files $uri /index.html;
+    }
+
+    location ~ ^/profile/(.*) {
+        if ($http_user_agent ~* "(WhatsApp|Telegram|Twitterbot|LinkedInBot|facebookexternalhit|Googlebot|bingbot|pintrest|Slackbot-LinkExpending|Discordbot)") {
+            rewrite ^/profile/(.*)$ /songdata/$1 break;
+            proxy_pass https://testapi.soundofmeme.com;
+        }
+
+        proxy_set_header Host               $host;
+        proxy_set_header X-Real-IP          $remote_addr;
+        proxy_set_header X-Forwarded-For    $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto  $scheme;
+
+        try_files $uri /index.html;
+    }
+
+    # Main frontend fallback route
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    # Sitemap proxy
+    location = /sitemap.xml {
+        proxy_pass https://testapi.soundofmeme.com/sitemap2/soundofmeme.com;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+
+    location /.well-known/ {
+        alias /var/www/.well-known/;
+        default_type application/json;
+        try_files $uri =404;
+    }
+
+
+}
+
+# HTTP to HTTPS Redirect Block
+server {
+    listen 80;
+    server_name soundofmeme.com www.soundofmeme.com;
+
+    # Redirect to HTTPS
+    if ($host = www.soundofmeme.com) {
+        return 301 https://$host$request_uri;
+    }
+
+    if ($host = soundofmeme.com) {
+        return 301 https://$host$request_uri;
+    }
+
+    return 404; # fallback
+}  i setup nginx to reroute the api calls here to from fastapi import Request,HTTPException
+from fastapi.responses import HTMLResponse
+from fastapi import APIRouter,Depends
+from typing import Optional
+from fastapi.security import OAuth2PasswordBearer
+from functions.auth.auth import get_current_user
+from functions.database.database import Database as db
+import logging
+from fastapi.responses import Response
+import traceback
+router = APIRouter()
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token",auto_error=False)
+async def get_optional_current_user(
+    token: Optional[str] = Depends(oauth2_scheme)
+) -> Optional[str]:
+    if token is None:
+        return None
+    try:
+        user = await get_current_user(token)
+        print(user)
+        return user
+    except HTTPException:
+        print("here")
+        return None
+
+async def get_song_by_slug2(slug):
+    try:
+        query = """
+        SELECT 
+            song_name,
+            song_url,
+            cover_image_url,
+            lyrics
+        FROM songs
+        WHERE slug = $1 AND status = 'completed'
+        """
+        row = await db.fetchrow(query, slug)
+        
+        if row:
+            return {
+                "song_name": row["song_name"],
+                "song_url": row["song_url"],
+                "cover_image_url": row["cover_image_url"],
+                "lyrics": row["lyrics"]
+            }
+        else:
+            raise HTTPException(status_code=404, detail="Song not found")
+    except Exception as e:
+        logging.error(f"Error in get_song_by_slug2: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal server error")
+        
+@router.get("/songdata/{song_name}", response_class=HTMLResponse)
+async def get_song_meta(
+    song_name: str,
+    request: Request,
+    current_user: Optional[str] = Depends(get_optional_current_user)
+):
+    user_agent = request.headers.get("user-agent", "").lower()
+    
+    # Check if request is from social media bot
+    is_bot = any(bot in user_agent for bot in [
+        "facebookexternalhit", "twitterbot", "telegrambot",
+        "whatsapp", "linkedinbot", "pinterest", "slackbot", "discordbot"
+    ])
+    
+    try:
+        # Fetch song details using existing get_song_by_slug function
+        song_details = await get_song_by_slug2(slug=song_name)
+        
+        # Generate metadata using actual song data
+        meta_data = {
+            "title": song_details["song_name"],
+            "description": (
+                f"{song_details.get('lyrics', '')[:150]}..."
+            ),
+            "image": song_details["cover_image_url"],
+            "url": f"https://soundofmeme.com/song/{song_name}",
+            "song_url": song_details["song_url"]
+        }
+
+        return f"""
+<!DOCTYPE html>
+<html>
+<head>
+    <title>{meta_data['title']} | Song Sound Of Meme Music</title>
+    
+    <!-- Enhanced Meta Tags -->
+    <meta name="description" content="Listen to '{meta_data['title']}' - AI-generated song. Create your own AI music for free! Turn memes, gifs, or ideas into music instantly on Sound Of Meme platform." />
+    <meta name="keywords" content="AI music, {meta_data['title']}, Generate AI music free, AI song generator, Free AI music platform, Create AI music online, Meme music, Viral music generator, AI music creation platform" />
+    <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large">
+    <link rel="canonical" href="{meta_data['url']}">
+    
+    <!-- Open Graph -->
+    <meta property="og:title" content="{meta_data['title']} | AI Generated Song | Sound Of Meme Music" />
+    <meta property="og:description" content="{meta_data['description']}" />
+    <meta property="og:image" content="{meta_data['image']}" />
+    <meta property="og:url" content="{meta_data['url']}" />
+    <meta property="og:type" content="music.song" />
+    <meta property="og:site_name" content="Sound Of Meme" />
+    
+    <!-- Twitter Card -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="{meta_data['title']} | AI Generated Music" />
+    <meta name="twitter:description" content="{meta_data['description']}" />
+    <meta name="twitter:image" content="{meta_data['image']}" />
+    
+
+</head>
+<body>
+    <!-- Primary Content -->
+    <h1>{meta_data['title']} - AI Generated Song | Sound Of Meme Music</h1>
+    
+    <!-- Song Description with Keywords -->
+    <p>Listen to "{meta_data['title']}" - an innovative AI-generated song created using advanced artificial intelligence technology. {meta_data['description']} Experience the future of music creation with Sound Of Meme's free AI music generator platform.</p>
+    
+    <!-- Audio Player -->
+    <audio controls aria-label="Play {meta_data['title']} AI generated song">
+        <source src="{meta_data['song_url']}" type="audio/mpeg">
+        Your browser doesn't support HTML5 audio. <a href="{meta_data['song_url']}">Download the song</a>.
+    </audio>
+    
+    <!-- Song Cover Image -->
+    <img src="{meta_data['image']}" alt="{meta_data['title']} AI generated song cover art - Sound Of Meme music platform" width="300" height="300" loading="lazy" />
+    
+    <!-- FAQ Section for Featured Snippets -->
+    <section>
+        <h2>Frequently Asked Questions About {meta_data['title']}</h2>
+        
+        <h3>What is "{meta_data['title']}"?</h3>
+        <p>"{meta_data['title']}" is an AI-generated song created using Sound Of Meme's advanced artificial intelligence music generation technology. This unique composition demonstrates how AI can create original music content from any concept or idea.</p>
+        
+        <h3>How was "{meta_data['title']}" created?</h3>
+        <p>This song was generated using our AI music creation platform that transforms text prompts, memes, or creative ideas into professional-quality musical compositions. The AI analyzes the input and generates original melodies, rhythms, and arrangements.</p>
+        
+        <h3>Can I create similar AI music for free?</h3>
+        <p>Yes! Sound Of Meme offers free AI music generation. You can create your own unique songs by providing prompts, ideas, or concepts to our AI music generator. No musical experience is required to produce professional-quality AI-generated music.</p>
+        
+        <h3>What genres can the AI music generator create?</h3>
+        <p>Our AI music platform can generate songs in multiple genres including pop, rock, hip-hop, electronic, classical, jazz, country, and many more. The AI adapts to different musical styles based on your creative input.</p>
+    </section>
+    
+    <!-- How-to Section -->
+    <section>
+        <h2>How to Create AI Music Like "{meta_data['title']}"</h2>
+        <ol>
+            <li><strong>Visit Sound Of Meme:</strong> Go to our AI music generation platform</li>
+            <li><strong>Enter Your Idea:</strong> Provide a concept, meme, or creative prompt</li>
+            <li><strong>Choose Style:</strong> Select your preferred musical genre and style</li>
+            <li><strong>Generate Music:</strong> Let our AI create your unique song</li>
+            <li><strong>Download & Share:</strong> Get your AI-generated music instantly</li>
+        </ol>
+    </section>
+    
+    <!-- Song Details -->
+    <section>
+        <h2>Song Information</h2>
+        <ul>
+            <li><strong>Title:</strong> {meta_data['title']}</li>
+            <li><strong>Platform:</strong> Sound Of Meme AI Music Generator</li>
+            <li><strong>Type:</strong> AI Generated Music</li>
+            <li><strong>Format:</strong> MP3 Audio</li>
+            <li><strong>Quality:</strong> High-definition audio</li>
+            <li><strong>Availability:</strong> Free to listen and share</li>
+        </ul>
+    </section>
+    
+    <!-- Secondary Headings for Additional Keywords -->
+    <h2>{meta_data['title']} | AI Music Generator</h2>
+    <h3>{meta_data['title']} | Free AI Song Creation</h3>
+    <h4>{meta_data['title']} | Artificial Intelligence Music</h4>
+    <h5>{meta_data['title']} | AI Song Platform</h5>
+    <h6>{meta_data['title']} | Music Generation Technology</h6>
+    
+    <!-- Footer Content for Additional SEO -->
+    <footer>
+        <p>Experience the future of music creation with "{meta_data['title']}" and discover how AI technology is revolutionizing the music industry. Create, share, and enjoy unlimited AI-generated music on Sound Of Meme - the ultimate platform for artificial intelligence music creation.</p>
+        
+        <p><strong>Related searches:</strong> AI music generator, free AI songs, artificial intelligence music, create AI music online, AI song maker, automated music creation, AI music platform, generate music with AI, AI composer, machine learning music</p>
+    </footer>
+</body>
+</html>
+        """
+    except HTTPException as he:
+        # Handle 404 and other HTTP errors
+        return HTMLResponse(
+            content=f"<html><body><h1>Error: {he.detail}</h1></body></html>",
+            status_code=he.status_code
+        )
+    except Exception as e:
+        logging.error(f"Error in get_song_meta: {str(e)}")
+        return HTMLResponse(
+            content="<html><body><h1>Internal Server Error</h1></body></html>",
+            status_code=500
+        )
+    # else:
+    #     # Redirect normal users to React app
+    #     return HTMLResponse(content="<html><body><h1>Error: {he.detail}</h1></body></html>")
+    #     # return HTMLResponse(content=open("/path/to/react-app/build/index.html").read())
+@router.get("/sitemap")
+async def get_sitemap():
+    try:
+        # Query to get all completed song slugs
+        query = """
+        SELECT slug 
+        FROM songs 
+        WHERE status = 'completed' AND publish = true
+        ORDER BY date_time DESC;
+        """
+        
+        rows = await db.fetch(query)
+        
+        # Start building the XML content
+        xml_content = '<?xml version="1.0" encoding="UTF-8"?>\n'
+        xml_content += '<?xml-stylesheet type="text/xsl" href="/sitemap-style.xsl"?>\n'
+        xml_content += '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        
+        # Add static routes
+        static_routes = [
+            ("", "daily", "1.0"),
+            ("discover", "weekly", "0.8"),
+            ("about", "monthly", "0.7"),
+            ("paper", "monthly", "0.7"),
+            ("creations", "weekly", "0.8"),
+            ("liked", "weekly", "0.8"),
+            ("create", "weekly", "0.8"),
+            ("login", "monthly", "0.6"),
+            ("changepassword", "monthly", "0.5"),
+            ("resetpassword", "monthly", "0.5"),
+            ("privacy-policy", "monthly", "0.6"),
+            ("ai-composed-music", "weekly", "0.9"),
+            ("artificial-intelligence-making-music", "weekly", "0.9"),
+            ("ai-song-maker", "weekly", "0.9"),
+            ("ai-music-maker", "weekly", "0.9"),
+            ("ai-music-generator-free", "weekly", "0.9"),
+            ("artificial-intelligence-singer", "weekly", "0.9")
+        ]
+        
+        # Add static URLs
+        for route, changefreq, priority in static_routes:
+            xml_content += f'    <url>\n'
+            # Special handling for root URL to avoid trailing slash
+            if route == "":
+                xml_content += f'        <loc>https://soundofmeme.com</loc>\n'
+            else:
+                xml_content += f'        <loc>https://soundofmeme.com/{route}</loc>\n'
+            xml_content += f'        <changefreq>{changefreq}</changefreq>\n'
+            xml_content += f'        <priority>{priority}</priority>\n'
+            xml_content += f'    </url>\n'
+        
+        # Add dynamic song URLs
+        for row in rows:
+            xml_content += f'    <url>\n'
+            xml_content += f'        <loc>https://soundofmeme.com/song/{row["slug"]}</loc>\n'
+            xml_content += f'        <changefreq>weekly</changefreq>\n'
+            xml_content += f'        <priority>0.8</priority>\n'
+            xml_content += f'    </url>\n'
+        
+        xml_content += '</urlset>'
+        
+        # Return XML response
+        return Response(
+            content=xml_content,
+            media_type="application/xml"
+        )
+        
+    except Exception as e:
+        traceback.print_exc()
+        logging.error(f"Error generating sitemap: {str(e)}")
+        raise HTTPException(status_code=500, detail="Error generating sitemap")
+    
+@router.get("/songdata2/{song_name}/{domain}", response_class=HTMLResponse)
+async def get_song_meta(
+    song_name: str,
+    domain: str,
+    request: Request
+    
+):
+    domain = domain.lower()
+    text = "Sound Of Meme"
+    user_agent = request.headers.get("user-agent", "").lower()
+    if domain == "somemusicmaker.com":
+        text = "Some Music Maker"
+    elif domain == "soundofmeme.com":
+        text = "Sound Of Meme"
+    elif domain == "some.fm":
+        text = "Some.fm"
+    elif domain == "someaimusic.com":
+        text = "Some Ai Music"
+    elif domain  == "somemusic.app":
+        text = "Some Music App"
+    else:
+        print("domain not found: ", domain)
+
+    # Check if request is from social media bot
+    is_bot = any(bot in user_agent for bot in [
+        "facebookexternalhit", "twitterbot", "telegrambot",
+        "whatsapp", "linkedinbot", "pinterest", "slackbot", "discordbot"
+    ])
+    
+    try:
+        # Format domain
+        if not domain.startswith(('http://', 'https://')):
+            domain = f'https://{domain}'
+        if domain.endswith('/'):
+            domain = domain[:-1]
+            
+        # Fetch song details
+        song_details = await get_song_by_slug2(slug=song_name)
+        
+        # Generate metadata using actual song data
+        meta_data = {
+            "title": song_details["song_name"],
+            "description": (
+                f"{song_details.get('lyrics', '')[:150]}..."
+            ),
+            "image": song_details["cover_image_url"],
+            "url": f"{domain}/song/{song_name}",
+            "song_url": song_details["song_url"]
+        }
+
+        return f"""
+<!DOCTYPE html>
+<html>
+    <head>
+        <title>{meta_data['title']} Song | Music created on {text}</title>
+        
+        <!-- Meta Tags -->
+        <meta name="description" content="Create AI-generated songs for free! Turn memes, gifs, or ideas into music instantly. Sound Of Meme is the ultimate AI music platform for creative minds." />
+        <meta name="keywords" content="AI music, Generate AI music free, AI song generator, Free AI music platform, Create AI music online, Meme music, Viral music generator, AI music creation platform, {meta_data['title']}" />
+        <meta property="og:title" content="{meta_data['title']} Song | Music created on {text}" />
+        <meta property="og:description" content="Listen and Create for free! Lyrics: {meta_data['description']}" />
+        <meta property="og:image" content="{meta_data['image']}" />
+        <meta property="og:url" content="{meta_data['url']}" />
+        <meta property="og:type" content="website" />
+        <meta property="og:audio" content="{meta_data['song_url']}" />
+        <meta property="og:audio:secure_url" content="{meta_data['song_url']}" />
+        <meta property="og:audio:type" content="audio/mpeg" />
+        
+        <!-- Twitter Card data -->
+        <meta name="twitter:card" content="summary_large_image" />
+        <meta name="twitter:title" content="{meta_data['title']} Song | Music created on {text}" />
+        <meta name="twitter:description" content="Listen and Create for free! Lyrics: {meta_data['description']}" />
+        <meta name="twitter:image" content="{meta_data['image']}" />
+    </head>
+    <body>
+        <h1>{meta_data['title']} Song | Music created on {text} </h1>
+        <p>{meta_data['description']}</p>
+        <h2>{meta_data['title']} | {text} </h2>
+        <h3>{meta_data['title']} | {text} ai music</h3>
+        <h4>{meta_data['title']} | {text} song platform</h4>
+        <h5>{meta_data['title']} | {text} song maker</h5>
+        <h6>{meta_data['title']} | AI song creator</h6>
+        <audio controls>
+            <source src="{meta_data['song_url']}" type="audio/mpeg">
+        </audio>
+    </body>
+</html>
+        """
+    except HTTPException as he:
+        return HTMLResponse(
+            content=f"<html><body><h1>Error: {he.detail}</h1></body></html>",
+            status_code=he.status_code
+        )
+    except Exception as e:
+        logging.error(f"Error in get_song_meta: {str(e)}")
+        return HTMLResponse(
+            content="<html><body><h1>Internal Server Error</h1></body></html>",
+            status_code=500
+        )
+
+@router.get("/sitemap2/{domain}")
+async def get_sitemap(domain: str):
+    try:
+        # Ensure domain is properly formatted
+        domain = domain.strip().lower()
+        if not domain.startswith(('http://', 'https://')):
+            domain = f'https://{domain}'
+        if domain.endswith('/'):
+            domain = domain[:-1]
+            
+        # Query to get all completed song slugs
+        songs_query = """
+        SELECT slug 
+        FROM songs 
+        WHERE status = 'completed' AND publish = true
+        ORDER BY date_time DESC;
+        """
+        
+        # Query to get all public playlists
+        playlists_query = """
+        SELECT slug, name
+        FROM playlist 
+        WHERE publish = true
+        ORDER BY created_at DESC;
+        """
+        
+        # Query to get all usernames and profile pictures
+        users_query = """
+        SELECT username, profileurl
+        FROM "user"
+        WHERE username IS NOT NULL
+        ORDER BY date_time DESC;
+        """
+        
+        # Execute all queries
+        songs = await db.fetch(songs_query)
+        playlists = await db.fetch(playlists_query)
+        users = await db.fetch(users_query)
+        
+        # Start building the XML content
+        xml_content = '<?xml version="1.0" encoding="UTF-8"?>\n'
+        xml_content += '<?xml-stylesheet type="text/xsl" href="/sitemap-style.xsl"?>\n'
+        xml_content += '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        
+        # Add static routes with their change frequency and priority
+        static_routes = [
+            ("", "daily", "1.0"),
+            ("discover", "weekly", "0.8"),
+            ("about", "monthly", "0.7"),
+            ("paper", "monthly", "0.7"),
+            ("creations", "weekly", "0.8"),
+            ("liked", "weekly", "0.8"),
+            ("create", "weekly", "0.8"),
+            ("login", "monthly", "0.6"),
+            ("changepassword", "monthly", "0.5"),
+            ("resetpassword", "monthly", "0.5"),
+            ("privacy-policy", "monthly", "0.6"),
+            ("ai-composed-music", "weekly", "0.9"),
+            ("artificial-intelligence-making-music", "weekly", "0.9"),
+            ("ai-song-maker", "weekly", "0.9"),
+            ("ai-music-maker", "weekly", "0.9"),
+            ("ai-music-generator-free", "weekly", "0.9"),
+            ("artificial-intelligence-singer", "weekly", "0.9"),
+            ("music-generator", "weekly", "0.9"),
+            ("ai-beat-maker", "weekly", "0.9"),
+            ("ai-music-generator-online", "weekly", "0.9"),
+            ("ai-music-generator-free-online", "weekly", "0.9"),
+            ("ai-song-generator", "weekly", "0.9"),
+            ("ai-song-generator-free", "weekly", "0.9"),
+            ("ai-music-generator", "weekly", "0.9"),
+            ("crypto-music", "weekly", "0.9"),
+            ("crypto-songs", "weekly", "0.9"),
+            ("music-ai-generator", "weekly", "0.9"),
+            ("free-ai-song-generator", "weekly", "0.9"),
+            ("free-ai-music-generator", "weekly", "0.9"),
+            ("ai-music-generator-free-no-sign-up", "weekly", "0.9"),
+            ("best-ai-music-generator", "weekly", "0.9"),
+            ("best-ai-song-generator", "weekly", "0.9"),
+            ("best-ai-song-generator-free", "weekly", "0.9"),
+            ("best-ai-music-generator-free", "weekly", "0.9"),
+            ("mp3-songs-download", "weekly", "0.9"),
+            ("mp3-songs-download-free", "weekly", "0.9"),
+            ("mp3-songs-download-free-online", "weekly", "0.9"),
+            ("mp3-songs-download-free-no-sign-up", "weekly", "0.9"),
+            ("audio-songs", "weekly", "0.9"),
+            ("songs-and-music", "weekly", "0.9"),
+            ("music-generator-ai", "weekly", "0.9"),
+            ("music-generator-ai-free", "weekly", "0.9"),
+            ("music-ai", "weekly", "0.9"),
+            ("music-ai-free", "weekly", "0.9"),
+            ("meme-songs", "weekly", "0.9"),
+            ("song-creator-ai", "weekly", "0.9"),
+            ("ai-generator-for-music", "weekly", "0.9"),
+            ("mp3-ke-gana", "weekly", "0.9"),
+            ("band-melody", "weekly", "0.9"),
+            ("music-songs", "weekly", "0.9"),
+        ]
+        
+        # Add static URLs
+        for route, changefreq, priority in static_routes:
+            xml_content += f'    <url>\n'
+            if route == "":
+                xml_content += f'        <loc>{domain}</loc>\n'
+            else:
+                xml_content += f'        <loc>{domain}/{route}</loc>\n'
+            xml_content += f'        <changefreq>{changefreq}</changefreq>\n'
+            xml_content += f'        <priority>{priority}</priority>\n'
+            xml_content += f'    </url>\n'
+        
+        # Add dynamic song URLs
+        for row in songs:
+            xml_content += f'    <url>\n'
+            xml_content += f'        <loc>{domain}/song/{row["slug"]}</loc>\n'
+            xml_content += f'        <changefreq>weekly</changefreq>\n'
+            xml_content += f'        <priority>0.8</priority>\n'
+            xml_content += f'    </url>\n'
+            
+        # Add user profile URLs
+        for user in users:
+            xml_content += f'    <url>\n'
+            xml_content += f'        <loc>{domain}/profile/{user["username"]}</loc>\n'
+            xml_content += f'        <changefreq>daily</changefreq>\n'
+            xml_content += f'        <priority>0.7</priority>\n'
+            # Add image metadata for user profiles
+            xml_content += f'    </url>\n'
+            
+        # Add playlist URLs
+        for playlist in playlists:
+            xml_content += f'    <url>\n'
+            xml_content += f'        <loc>{domain}/playlist?id={playlist["slug"]}</loc>\n'
+            xml_content += f'        <changefreq>daily</changefreq>\n'
+            xml_content += f'        <priority>0.7</priority>\n'
+            # Add default image for playlists
+            xml_content += f'    </url>\n'
+        
+        xml_content += '</urlset>'
+        
+        # Return XML response
+        return Response(
+            content=xml_content,
+            media_type="application/xml"
+        )
+        
+    except Exception as e:
+        traceback.print_exc()
+        logging.error(f"Error generating sitemap: {str(e)}")
+        raise HTTPException(status_code=500, detail="Error generating sitemap")
+    
+async def get_profile_info(username: str):
+    """Fetch profile information for a user."""
+    try:
+        query = '''
+        SELECT 
+            u.name,
+            u.profileurl,
+            u.sub,
+            (
+                SELECT COUNT(*)
+                FROM songs s
+                WHERE s.user_id = u.email
+                AND s.status = 'completed'
+            ) as total_songs,
+            (
+                SELECT COUNT(*)
+                FROM user_likes ul
+                WHERE ul.user_id = u.email
+            ) as total_likes,
+            (
+                SELECT COUNT(*)
+                FROM playlist p
+                WHERE p."user" = u.email
+            ) as total_playlists
+        FROM "user" u
+        WHERE u.username = $1;
+        '''
+        
+        user = await db.fetchrow(query, username)
+        
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+            
+        return {
+            "name": user['name'],
+            "profile_url": user['profileurl'] if user['profileurl'] else "https://soundofmeme.s3.amazonaws.com/default-green-frog.png",
+            "subscription_type": user['sub'],
+            "total_songs": user['total_songs'],
+            "total_likes": user['total_likes'],
+            "total_playlists": user['total_playlists']
+        }
+    except Exception as e:
+        logging.error(f"Error in get_profile_info: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal server error")
+
+
+@router.get("/profiledata2/{username}/{domain}", response_class=HTMLResponse)
+async def get_profile_meta(
+    username: str,
+    domain: str,
+    request: Request
+):
+    domain = domain.lower()
+    text = "Sound Of Meme"
+    
+    if domain == "somemusicmaker.com":
+        text = "Some Music Maker"
+    elif domain == "soundofmeme.com":
+        text = "Sound Of Meme"
+    elif domain == "some.fm":
+        text = "Some.fm"
+    elif domain == "someaimusic.com":
+        text = "Some Ai Music"
+    elif domain == "somemusic.app":
+        text = "Some Music App"
+    
+    try:
+        # Format domain
+        if not domain.startswith(('http://', 'https://')):
+            domain = f'https://{domain}'
+        if domain.endswith('/'):
+            domain = domain[:-1]
+            
+        # Fetch profile details
+        profile = await get_profile_info(username)
+        
+        meta_data = {
+            "title": f"{profile['name']}'s Profile",
+            "description": f"Check out {profile['name']}'s profile on {text}! They have created {profile['total_songs']} songs, {profile['total_playlists']} playlists, and liked {profile['total_likes']} songs.",
+            "image": profile['profile_url'],
+            "url": f"{domain}/profile/{username}"
+        }
+
+        return f"""
+<!DOCTYPE html>
+<html>
+<head>
+    <title>{meta_data['title']} Profile | Music Creator on {text}</title>
+    
+    <!-- Enhanced Meta Tags -->
+    <meta name="description" content="Discover {meta_data['title']}'s AI-generated music on {text}. Listen to their songs and create your own AI music for free! Join {text} - the ultimate AI music platform for creative minds." />
+    <meta name="keywords" content="AI music, {meta_data['title']}, music creator, AI song generator, Free AI music platform, Create AI music online, {text}, AI music creation platform, music artist profile" />
+    <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large">
+    <link rel="canonical" href="{meta_data['url']}">
+    
+    <!-- Open Graph -->
+    <meta property="og:title" content="{meta_data['title']} Profile | Music Creator on {text}" />
+    <meta property="og:description" content="Discover {meta_data['title']}'s AI music creations: {meta_data['description']}" />
+    <meta property="og:image" content="{meta_data['image']}" />
+    <meta property="og:url" content="{meta_data['url']}" />
+    <meta property="og:type" content="profile" />
+    <meta property="og:site_name" content="{text}" />
+    
+    <!-- Twitter Card -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="{meta_data['title']} Profile | Music Creator on {text}" />
+    <meta name="twitter:description" content="Discover {meta_data['title']}'s AI music creations: {meta_data['description']}" />
+    <meta name="twitter:image" content="{meta_data['image']}" />
+</head>
+<body>
+    <!-- Primary Content -->
+    <h1>{meta_data['title']} - Music Creator Profile on {text}</h1>
+    
+    <!-- Profile Description -->
+    <p>Welcome to {meta_data['title']}'s music creator profile on {text}. {meta_data['description']} Discover their AI-generated songs and get inspired to create your own music using {text}'s advanced AI music generation technology.</p>
+    
+    <!-- Profile Image -->
+    <img src="{meta_data['image']}" alt="{meta_data['title']} profile picture - Music creator on {text} AI music platform" width="200" height="200" loading="lazy" />
+    
+    <!-- FAQ Section for Featured Snippets -->
+    <section>
+        <h2>About {meta_data['title']} - Music Creator on {text}</h2>
+        
+        <h3>Who is {meta_data['title']}?</h3>
+        <p>{meta_data['title']} is a talented music creator on {text} platform who uses artificial intelligence to generate unique and creative songs. They demonstrate how anyone can create professional-quality music using AI technology.</p>
+        
+        <h3>What type of music does {meta_data['title']} create?</h3>
+        <p>{meta_data['title']} creates diverse AI-generated music across multiple genres using {text}'s advanced music generation platform. Their creations showcase the versatility and creativity possible with AI music technology.</p>
+        
+        <h3>How can I listen to {meta_data['title']}'s music?</h3>
+        <p>You can listen to all of {meta_data['title']}'s AI-generated songs directly on their {text} profile page. All music is available to stream for free, and you can discover their latest creations and musical experiments.</p>
+        
+        <h3>Can I create music like {meta_data['title']} on {text}?</h3>
+        <p>Absolutely! {text} provides the same AI music generation tools that {meta_data['title']} uses. You can create your own unique songs by providing prompts, ideas, or concepts to our AI music generator - no musical experience required.</p>
+    </section>
+    
+    <!-- How-to Section -->
+    <section>
+        <h2>How to Start Creating AI Music Like {meta_data['title']} on {text}</h2>
+        <ol>
+            <li><strong>Join {text}:</strong> Create your free account on our AI music platform</li>
+            <li><strong>Explore Creators:</strong> Follow {meta_data['title']} and other talented music creators</li>
+            <li><strong>Get Inspired:</strong> Listen to different styles and genres of AI-generated music</li>
+            <li><strong>Start Creating:</strong> Use prompts and ideas to generate your first AI song</li>
+            <li><strong>Share Your Music:</strong> Build your own profile and share your AI creations</li>
+        </ol>
+    </section>
+    
+    <!-- Creator Profile Details -->
+    <section>
+        <h2>{meta_data['title']} Creator Information</h2>
+        <ul>
+            <li><strong>Creator Name:</strong> {meta_data['title']}</li>
+            <li><strong>Platform:</strong> {text} AI Music Community</li>
+            <li><strong>Specialization:</strong> AI-Generated Music Creation</li>
+            <li><strong>Profile Type:</strong> Music Creator & Artist</li>
+            <li><strong>Join Date:</strong> Active {text} Community Member</li>
+            <li><strong>Creative Focus:</strong> Innovative AI Music Compositions</li>
+        </ul>
+    </section>
+    
+    <!-- Community Section -->
+    <section>
+        <h2>Join the {text} Music Creator Community</h2>
+        <p>Connect with {meta_data['title']} and thousands of other music creators who are revolutionizing music production with AI technology. {text} is more than just a platform - it's a community of innovative creators pushing the boundaries of what's possible with artificial intelligence in music.</p>
+        
+        <p><strong>Why join the {text} creator community:</strong></p>
+        <ul>
+            <li>Connect with creators like {meta_data['title']}</li>
+            <li>Share and discover AI-generated music</li>
+            <li>Learn from experienced AI music creators</li>
+            <li>Collaborate on musical projects</li>
+            <li>Get feedback on your AI music creations</li>
+            <li>Stay updated on AI music trends and techniques</li>
+        </ul>
+    </section>
+    
+    <!-- Call to Action -->
+    <section>
+        <h2>Start Your AI Music Journey Today</h2>
+        <p>Inspired by {meta_data['title']}'s creativity? Join {text} and start creating your own AI-generated music today. Our platform makes it easy for anyone to produce professional-quality music using cutting-edge artificial intelligence technology.</p>
+        
+        <p><strong>Get started with {text}:</strong></p>
+        <ul>
+            <li>100% free AI music generation</li>
+            <li>No musical experience required</li>
+            <li>Follow creators like {meta_data['title']}</li>
+            <li>Build your own music creator profile</li>
+            <li>Join a supportive creator community</li>
+            <li>Access to multiple music genres and styles</li>
+        </ul>
+    </section>
+    
+    <!-- About Platform Section -->
+    <section>
+        <h2>About {text} - AI Music Creation Platform</h2>
+        <p>{text} is the leading artificial intelligence music generation platform where creators like {meta_data['title']} transform ideas into professional-quality music. Our advanced AI technology empowers anyone to create unique, engaging musical content without technical expertise.</p>
+        
+        <p>Whether you're inspired by {meta_data['title']}'s work or want to explore your own musical creativity, {text} provides the tools and community to bring your musical visions to life through the power of artificial intelligence.</p>
+    </section>
+    
+    <!-- Secondary Headings for Additional Keywords -->
+    <h2>{meta_data['title']} | {text} Music Creator</h2>
+    <h3>{meta_data['title']} | {text} AI Music Artist</h3>
+    <h4>{meta_data['title']} | {text} Profile</h4>
+    <h5>{meta_data['title']} | AI Music Composer</h5>
+    <h6>{meta_data['title']} | Digital Music Creator</h6>
+</body>
+</html>
+        """
+    except HTTPException as he:
+        return HTMLResponse(
+            content=f"<html><body><h1>Error: {he.detail}</h1></body></html>",
+            status_code=he.status_code
+        )
+    except Exception as e:
+        logging.error(f"Error in get_profile_meta: {str(e)}")
+        return HTMLResponse(
+            content="<html><body><h1>Internal Server Error</h1></body></html>",
+            status_code=500
+        )
+
+async def get_playlist_info(slug: str):
+    """
+    Fetch playlist information including the cover image from the latest song.
+    
+    Args:
+        slug (str): The playlist's slug identifier
+        
+    Returns:
+        dict: Playlist information including name, creator, song count, and cover image
+    """
+    try:
+        # First check if playlist exists at all
+        check_query = '''
+        SELECT p.slug, p.publish 
+        FROM playlist p 
+        WHERE p.slug = $1
+        '''
+        
+        playlist_check = await db.fetchrow(check_query, slug)
+        
+        if not playlist_check:
+            raise HTTPException(status_code=404, detail="Playlist not found")
+        
+        if not playlist_check['publish']:
+            raise HTTPException(status_code=404, detail="Playlist not found")
+        
+        # If playlist exists and is published, get full details
+        query = '''
+        WITH playlist_data AS (
+            SELECT 
+                p.name,
+                p."user",
+                COALESCE(array_length(p.songid, 1), 0) as song_count,
+                u.username as creator_username,
+                (
+                    SELECT s.cover_image_url
+                    FROM songs s
+                    WHERE s.song_id = ANY(p.songid)
+                    AND s.status = 'completed'
+                    ORDER BY s.date_time DESC
+                    LIMIT 1
+                ) as latest_song_cover
+            FROM playlist p
+            JOIN "user" u ON p."user" = u.email
+            WHERE p.slug = $1 AND p.publish = true
+        )
+        SELECT *,
+        (
+            CASE 
+                WHEN latest_song_cover IS NOT NULL THEN latest_song_cover
+                ELSE 'https://soundofmeme.s3.amazonaws.com/default-green-frog.png'
+            END
+        ) as display_image
+        FROM playlist_data;
+        '''
+        
+        playlist = await db.fetchrow(query, slug)
+            
+        return {
+            "name": playlist['name'],
+            "creator_username": playlist['creator_username'],
+            "song_count": playlist['song_count'],
+            "cover_image": playlist['display_image']
+        }
+    except Exception as e:
+        logging.error(f"Error in get_playlist_info: {str(e)}")
+        raise HTTPException(status_code=404, detail="Playlist not found")
+
+@router.get("/playlistdata2/{playlist_slug}/{domain}", response_class=HTMLResponse)
+async def get_playlist_meta(
+    playlist_slug: str,
+    domain: str,
+    request: Request
+):
+    domain = domain.lower()
+    text = "Sound Of Meme"
+    
+    if domain == "somemusicmaker.com":
+        text = "Some Music Maker"
+    elif domain == "soundofmeme.com":
+        text = "Sound Of Meme"
+    elif domain == "some.fm":
+        text = "Some.fm"
+    elif domain == "someaimusic.com":
+        text = "Some Ai Music"
+    elif domain == "somemusic.app":
+        text = "Some Music App"
+    
+    try:
+        # Format domain
+        if not domain.startswith(('http://', 'https://')):
+            domain = f'https://{domain}'
+        if domain.endswith('/'):
+            domain = domain[:-1]
+            
+        # Fetch playlist details
+        playlist = await get_playlist_info(playlist_slug)
+        
+        meta_data = {
+            "title": playlist['name'],
+            "description": f"A playlist by {playlist['creator_username']} on {text} containing {playlist['song_count']} songs.",
+            "image": playlist['cover_image'],
+            "url": f"{domain}/playlist?id={playlist_slug}"
+        }
+
+        return f"""
+<!DOCTYPE html>
+<html>
+<head>
+    <title>{meta_data['title']} | AI Music Playlist on {text}</title>
+    
+    <!-- Enhanced Meta Tags -->
+    <meta name="description" content="Listen to '{meta_data['title']}' playlist by {playlist['creator_username']} on {text}. {meta_data['description']} Discover curated AI-generated music collections and create your own playlists." />
+    <meta name="keywords" content="AI music playlist, {playlist['creator_username']}, {text}, music collection, {meta_data['title']}, curated playlist, AI songs, music discovery" />
+    <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large">
+    <link rel="canonical" href="{meta_data['url']}">
+    
+    <!-- Open Graph -->
+    <meta property="og:title" content="{meta_data['title']} | AI Music Playlist by {playlist['creator_username']}" />
+    <meta property="og:description" content="{meta_data['description']}" />
+    <meta property="og:image" content="{meta_data['image']}" />
+    <meta property="og:url" content="{meta_data['url']}" />
+    <meta property="og:type" content="music.playlist" />
+    <meta property="og:site_name" content="{text}" />
+    
+    <!-- Twitter Card -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="{meta_data['title']} | AI Music Playlist on {text}" />
+    <meta name="twitter:description" content="{meta_data['description']}" />
+    <meta name="twitter:image" content="{meta_data['image']}" />
+</head>
+<body>
+    <!-- Primary Content -->
+    <h1>{meta_data['title']} - AI Music Playlist on {text}</h1>
+    
+    <!-- Playlist Description -->
+    <p>Discover "{meta_data['title']}" - a curated AI music playlist created by {playlist['creator_username']} on {text}. {meta_data['description']} Experience this handpicked collection of AI-generated songs and explore the diverse world of artificial intelligence music creation.</p>
+    
+    <!-- Playlist Cover Image -->
+    <img src="{meta_data['image']}" alt="{meta_data['title']} playlist cover - AI music collection by {playlist['creator_username']} on {text}" width="300" height="300" loading="lazy" />
+    
+    <!-- FAQ Section for Featured Snippets -->
+    <section>
+        <h2>About "{meta_data['title']}" AI Music Playlist</h2>
+        
+        <h3>What is the "{meta_data['title']}" playlist?</h3>
+        <p>"{meta_data['title']}" is a carefully curated AI music playlist created by {playlist['creator_username']} on {text} platform. This collection showcases diverse AI-generated songs that demonstrate the creativity and versatility of artificial intelligence in music production.</p>
+        
+        <h3>Who created the "{meta_data['title']}" playlist?</h3>
+        <p>This playlist was curated by {playlist['creator_username']}, an active member of the {text} community. {playlist['creator_username']} has carefully selected AI-generated songs to create a cohesive and engaging listening experience.</p>
+        
+        <h3>How can I listen to the "{meta_data['title']}" playlist?</h3>
+        <p>You can listen to the complete "{meta_data['title']}" playlist for free on {text}. Simply visit this page to stream all the AI-generated songs in the collection, and discover new favorites in artificial intelligence music.</p>
+        
+        <h3>Can I create my own AI music playlist on {text}?</h3>
+        <p>Yes! {text} allows all users to create and share their own AI music playlists. You can curate collections of your favorite AI-generated songs, organize them by genre, mood, or theme, and share them with the {text} community.</p>
+    </section>
+    
+    <!-- How-to Section -->
+    <section>
+        <h2>How to Create AI Music Playlists Like "{meta_data['title']}" on {text}</h2>
+        <ol>
+            <li><strong>Explore {text}:</strong> Discover AI-generated songs across different genres and styles</li>
+            <li><strong>Find Your Favorites:</strong> Save songs that resonate with your musical taste</li>
+            <li><strong>Create Playlist:</strong> Organize your selected AI songs into themed collections</li>
+            <li><strong>Add Description:</strong> Write engaging descriptions like "{meta_data['title']}"</li>
+            <li><strong>Share with Community:</strong> Publish your playlist for other {text} users to discover</li>
+        </ol>
+    </section>
+    
+    <!-- Playlist Details -->
+    <section>
+        <h2>"{meta_data['title']}" Playlist Information</h2>
+        <ul>
+            <li><strong>Playlist Name:</strong> {meta_data['title']}</li>
+            <li><strong>Created by:</strong> {playlist['creator_username']}</li>
+            <li><strong>Platform:</strong> {text} AI Music Platform</li>
+            <li><strong>Content Type:</strong> Curated AI Music Collection</li>
+            <li><strong>Genre:</strong> AI-Generated Music Compilation</li>
+            <li><strong>Availability:</strong> Free to listen and discover</li>
+        </ul>
+    </section>
+    
+    <!-- Playlist Benefits Section -->
+    <section>
+        <h2>Why Listen to Curated AI Music Playlists?</h2>
+        <p>Playlists like "{meta_data['title']}" offer a curated gateway into the world of AI-generated music. {playlist['creator_username']} has done the work of discovering and organizing exceptional AI songs, making it easier for you to explore and enjoy artificial intelligence music.</p>
+        
+        <p><strong>Benefits of AI music playlists on {text}:</strong></p>
+        <ul>
+            <li>Discover new AI-generated songs and artists</li>
+            <li>Experience diverse musical styles created by AI</li>
+            <li>Save time finding quality AI music content</li>
+            <li>Get inspired to create your own AI songs</li>
+            <li>Connect with curators like {playlist['creator_username']}</li>
+            <li>Stay updated on AI music trends and innovations</li>
+        </ul>
+    </section>
+    
+    <!-- Music Discovery Section -->
+    <section>
+        <h2>Explore AI Music Like "{meta_data['title']}"</h2>
+        <p>The "{meta_data['title']}" playlist represents just one example of the incredible diversity in AI-generated music available on {text}. From electronic beats to classical compositions, from pop melodies to experimental sounds, AI music creation offers endless possibilities for musical exploration.</p>
+        
+        <p>Whether you're a music enthusiast, content creator, or curious about AI technology, playlists like "{meta_data['title']}" provide an accessible way to experience the cutting-edge intersection of artificial intelligence and musical creativity.</p>
+    </section>
+    
+    <!-- Call to Action -->
+    <section>
+        <h2>Start Your AI Music Journey with {text}</h2>
+        <p>Inspired by "{meta_data['title']}" and {playlist['creator_username']}'s curation? Join {text} today and start creating your own AI music playlists. Discover, organize, and share your favorite AI-generated songs with a community of music lovers and creators.</p>
+        
+        <p><strong>Join {text} to:</strong></p>
+        <ul>
+            <li>Create unlimited AI music playlists</li>
+            <li>Follow curators like {playlist['creator_username']}</li>
+            <li>Generate your own AI songs</li>
+            <li>Discover new AI music daily</li>
+            <li>Connect with AI music enthusiasts</li>
+            <li>Build your personal AI music library</li>
+        </ul>
+    </section>
+    
+    <!-- Platform Information -->
+    <section>
+        <h2>About {text} AI Music Playlists</h2>
+        <p>{text} is home to thousands of curated AI music playlists like "{meta_data['title']}" created by passionate music curators like {playlist['creator_username']}. Our platform combines advanced AI music generation with community-driven curation to deliver the best AI music discovery experience.</p>
+        
+        <p>Every playlist on {text} represents hours of careful selection and organization by members of our creative community, ensuring you always have access to high-quality, engaging AI-generated music collections.</p>
+    </section>
+    
+    <!-- Secondary Headings for Additional Keywords -->
+    <h2>{meta_data['title']} | {text} AI Music Collection</h2>
+    <h3>{meta_data['title']} | Curated by {playlist['creator_username']}</h3>
+    <h4>{meta_data['title']} | AI Generated Music Playlist</h4>
+    <h5>{meta_data['title']} | {text} Music Discovery</h5>
+    <h6>{meta_data['title']} | Artificial Intelligence Playlist</h6>
+</body>
+</html>
+        """
+    except HTTPException as he:
+        traceback.print_exc()
+        return HTMLResponse(
+            content=f"<html><body><h1>Error: {he.detail}</h1></body></html>",
+            status_code=he.status_code
+        )
+    except Exception as e:
+        logging.error(f"Error in get_playlist_meta: {str(e)}")
+        return HTMLResponse(
+            content="<html><body><h1>Playlist not found</h1></body></html>",
+            status_code=404
+        )
+
+@router.get("/robots/{domain}")
+async def get_robots_txt(domain: str):
+    try:
+        # Ensure domain is properly formatted
+        domain = domain.strip().lower()
+        if not domain.startswith(('http://', 'https://')):
+            domain = f'https://{domain}'
+        if domain.endswith('/'):
+            domain = domain[:-1]
+            
+        # Create robots.txt content
+        robots_content = f"""User-agent: *
+Disallow: /changepassword
+Disallow: /resetpassword
+Allow: /
+Sitemap: {domain}/sitemap.xml"""
+        
+        # Return text response
+        return Response(
+            content=robots_content,
+            media_type="text/plain"
+        )
+        
+    except Exception as e:
+        logging.error(f"Error generating robots.txt: {str(e)}")
+        raise HTTPException(status_code=500, detail="Error generating robots.txt") but seems like song data is working but profile and others are not working fine
